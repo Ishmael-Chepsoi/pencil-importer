@@ -7,7 +7,9 @@
   "editorType": ["figma"],
   "networkAccess": {
     "allowedDomains": [
-      "https://cdn.jsdelivr.net"
+      "https://cdn.jsdelivr.net",
+      "https://images.unsplash.com",
+      "https://plus.unsplash.com"
     ]
   },
   "documentAccess": "dynamic-page"

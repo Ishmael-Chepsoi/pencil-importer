@@ -11,7 +11,7 @@
       color: #1e1e1e;
       background: #fff;
       padding: 16px;
-      width: 340px;
+      width: 360px;
     }
 
     h2 { font-size: 14px; font-weight: 600; margin-bottom: 16px; }
@@ -42,15 +42,36 @@
     }
     .drop-zone .text .secondary { font-size: 11px; color: #888; margin-top: 2px; }
     .drop-zone.selected { border-color: #1bc47d; background: #f0fff8; }
+    .drop-zone.partial  { border-color: #f0a020; background: #fffaf0; }
 
     .divider { height: 1px; background: #f0f0f0; margin: 14px 0; }
 
+    #boards-wrap { display: none; }
+    #board-list {
+      border: 1px solid #e6e6e6; border-radius: 6px; max-height: 190px; overflow-y: auto;
+      padding: 4px 0; background: #fafafa;
+    }
+    #board-list label {
+      display: flex; align-items: center; gap: 8px; padding: 3px 10px; cursor: pointer;
+      font-size: 11px; color: #333;
+    }
+    #board-list label:hover { background: #f0f8ff; }
+    #board-list .count { margin-left: auto; color: #999; font-variant-numeric: tabular-nums; }
+    .board-tools { display: flex; gap: 6px; align-items: center; margin: 6px 0 8px; }
+    .board-tools button { flex: 0 0 auto; height: 22px; padding: 0 8px; font-size: 11px; background: #f5f5f5; color: #333; }
+    .board-tools .sum { margin-left: auto; font-size: 11px; color: #555; }
+    .board-tools .sum.heavy { color: #e08a00; font-weight: 600; }
+    .opt { display: flex; gap: 8px; align-items: flex-start; font-size: 11px; color: #444; margin-top: 6px; line-height: 1.4; }
+
     #progress-wrap { display: none; margin-bottom: 14px; }
-    #progress-label { font-size: 11px; color: #555; margin-bottom: 6px; }
+    #progress-label {
+      font-size: 11px; color: #555; margin-bottom: 6px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
     #progress-bar-bg { height: 4px; background: #eee; border-radius: 2px; overflow: hidden; }
     #progress-bar { height: 100%; background: #18a0fb; border-radius: 2px; width: 0%; transition: width 0.15s; }
 
-    #status { font-size: 11px; min-height: 16px; color: #888; margin-bottom: 12px; }
+    #status { font-size: 11px; min-height: 16px; color: #888; margin-bottom: 12px; line-height: 1.5; }
     #status.error   { color: #e53935; }
     #status.success { color: #1bc47d; }
 
@@ -64,6 +85,8 @@
     #btn-import:hover:not(:disabled) { background: #0d8ee0; }
     #btn-cancel { background: #f5f5f5; color: #333; }
     #btn-cancel:hover:not(:disabled) { background: #ebebeb; }
+    #btn-repair { background: #f0f8ff; color: #0d6fb8; }
+    #btn-repair:hover:not(:disabled) { background: #e0f0ff; }
 
     .note { font-size: 10.5px; color: #aaa; margin-top: 10px; line-height: 1.5; }
 
@@ -93,22 +116,34 @@
       <span class="icon">📄</span>
       <div class="text">
         <div class="primary" id="pen-name">Choose a .pen file…</div>
-        <div class="secondary">JSON design file exported from Pencil</div>
+        <div class="secondary" id="pen-info">JSON design file saved by Pencil</div>
       </div>
       <input type="file" id="input-pen" accept=".pen,.json" />
     </div>
   </div>
 
   <div class="section">
-    <label class="field-label">2. Images folder <span style="color:#aaa;font-weight:400">(optional)</span></label>
+    <label class="field-label">2. Folder with the .pen file <span style="color:#aaa;font-weight:400">(for images)</span></label>
     <div class="drop-zone" id="zone-img">
       <span class="icon">🖼</span>
       <div class="text">
-        <div class="primary" id="img-name">Select the images/ folder…</div>
-        <div class="secondary" id="img-count">No images selected</div>
+        <div class="primary" id="img-name">Select the folder that contains the .pen…</div>
+        <div class="secondary" id="img-count">Images are matched by their path in the file</div>
       </div>
       <input type="file" id="input-img" multiple webkitdirectory />
     </div>
+  </div>
+
+  <div class="section" id="boards-wrap">
+    <label class="field-label">3. Boards to import <span style="color:#aaa;font-weight:400">(a few at a time)</span></label>
+    <div class="board-tools">
+      <button id="btn-all">All</button>
+      <button id="btn-none">None</button>
+      <span class="sum" id="board-sum"></span>
+    </div>
+    <div id="board-list"></div>
+    <label class="opt"><input type="checkbox" id="opt-skip-rows" /> <span>Skip the original <b>"Row · …"</b> rows (keep the new "Play · …" rows and headers)</span></label>
+    <label class="opt"><input type="checkbox" id="opt-per-page" checked /> <span>Put each board on its own Figma page</span></label>
   </div>
 
   <div class="divider"></div>
@@ -121,36 +156,41 @@
   <div id="status"></div>
 
   <div class="btn-row">
-    <button id="btn-cancel">Cancel</button>
+    <button id="btn-cancel">Close</button>
+    <button id="btn-repair" disabled title="Fill in images that came through grey in boards already on this page">Fix grey images</button>
     <button id="btn-import" disabled>Import</button>
   </div>
 
   <p class="note">
-    Images streamed individually · Lucide icons fetched as SVG · Remote image fills auto-fetched
+    Components are expanded with their overrides · Icons (Lucide, Feather, Material Symbols, Phosphor) are fetched as SVG · Remote images are downloaded
   </p>
 
   <div id="log-wrap">
     <div id="log-toggle" onclick="toggleLog()">▶ Console log <span id="log-count"></span></div>
-    <div id="log-panel" id="log-panel"></div>
+    <div id="log-panel"></div>
   </div>
 
   <script>
     var penData    = null;
-    var imageFiles = [];   // File objects from directory picker
+    var imageFiles = [];   // File objects from the directory picker
 
     var inputPen   = document.getElementById('input-pen');
     var inputImg   = document.getElementById('input-img');
     var zonePen    = document.getElementById('zone-pen');
     var zoneImg    = document.getElementById('zone-img');
     var penNameEl  = document.getElementById('pen-name');
+    var penInfoEl  = document.getElementById('pen-info');
     var imgNameEl  = document.getElementById('img-name');
     var imgCountEl = document.getElementById('img-count');
     var btnImport  = document.getElementById('btn-import');
+    var btnRepair  = document.getElementById('btn-repair');
     var btnCancel  = document.getElementById('btn-cancel');
     var statusEl   = document.getElementById('status');
     var progressWrap  = document.getElementById('progress-wrap');
     var progressBar   = document.getElementById('progress-bar');
     var progressLabel = document.getElementById('progress-label');
+
+    var IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg)$/i;
 
     // ── .pen file ─────────────────────────────────────────────────────────────
     inputPen.addEventListener('change', function() {
@@ -160,39 +200,185 @@
       reader.onload = function(e) {
         try {
           penData = JSON.parse(e.target.result);
+          if (!penData || !Array.isArray(penData.children)) throw new Error('no children');
           penNameEl.textContent = file.name;
+          penInfoEl.textContent = penData.children.length + ' top-level layer' + (penData.children.length !== 1 ? 's' : '') +
+            (penData.version ? ' · format ' + penData.version : '');
           zonePen.classList.add('selected');
           setStatus('');
+          buildBoardList();
         } catch(_) {
-          setStatus('Invalid JSON in .pen file.', 'error');
+          setStatus('This file is not a readable .pen (JSON) file.', 'error');
           penData = null;
+          zonePen.classList.remove('selected');
         }
+        updateImageSummary();
         checkReady();
       };
       reader.readAsText(file);
     });
 
-    // ── Images folder ─────────────────────────────────────────────────────────
+    // ── Folder ────────────────────────────────────────────────────────────────
     inputImg.addEventListener('change', function() {
-      var files = Array.from(inputImg.files).filter(function(f) {
-        return /\.(png|jpg|jpeg|gif|webp|svg)$/i.test(f.name);
-      });
-      imageFiles = files;
-      if (files.length > 0) {
-        var parts = (files[0].webkitRelativePath || files[0].name).split('/');
-        imgNameEl.textContent = parts.length > 1 ? parts[0] + '/' : files[0].name;
-        imgCountEl.textContent = files.length + ' image' + (files.length !== 1 ? 's' : '') + ' found';
-        zoneImg.classList.add('selected');
-      } else {
-        imgNameEl.textContent = 'Select the images/ folder…';
-        imgCountEl.textContent = 'No images selected';
-        zoneImg.classList.remove('selected');
+      imageFiles = Array.from(inputImg.files).filter(function(f) { return IMAGE_EXT.test(f.name); });
+      var first = inputImg.files[0];
+      if (first) {
+        var parts = (first.webkitRelativePath || first.name).split('/');
+        imgNameEl.textContent = parts.length > 1 ? parts[0] + '/' : first.name;
       }
+      updateImageSummary();
       setStatus('');
       checkReady();
     });
 
-    function checkReady() { btnImport.disabled = !penData; }
+    /** Shows how many of the file's local images the chosen folder provides. */
+    function updateImageSummary() {
+      zoneImg.classList.remove('selected', 'partial');
+      if (!inputImg.files.length) return;
+      if (!penData) {
+        imgCountEl.textContent = imageFiles.length + ' image file' + (imageFiles.length !== 1 ? 's' : '') + ' found';
+        zoneImg.classList.add('selected');
+        return;
+      }
+      var urls = {};
+      scanImageUrls(penData, urls);
+      var local = Object.keys(urls).filter(function(u) { return !/^(https?:|data:)/i.test(u); });
+      var missing = local.filter(function(u) { return !findLocalFile(u); });
+      if (!local.length) {
+        imgCountEl.textContent = 'The file uses no local images';
+        zoneImg.classList.add('selected');
+      } else if (!missing.length) {
+        imgCountEl.textContent = 'All ' + local.length + ' local images found';
+        zoneImg.classList.add('selected');
+      } else {
+        imgCountEl.textContent = (local.length - missing.length) + ' of ' + local.length + ' found · missing ' + missing.slice(0, 3).join(', ') + (missing.length > 3 ? '…' : '');
+        zoneImg.classList.add('partial');
+      }
+    }
+
+    function scanImageUrls(o, out) {
+      if (Array.isArray(o)) { o.forEach(function(x) { scanImageUrls(x, out); }); return; }
+      if (!o || typeof o !== 'object') return;
+      if (o.type === 'image' && typeof o.url === 'string' && o.url.charAt(0) !== '$') out[normUrl(o.url)] = true;
+      for (var k in o) if (o[k] && typeof o[k] === 'object') scanImageUrls(o[k], out);
+    }
+
+    // ── Board picker ──────────────────────────────────────────────────────────
+    // Importing a whole large file at once runs Figma out of memory, so the
+    // user picks a batch of boards; only those (plus the components they use)
+    // are sent to the plugin.
+    var HEAVY = 15000;            // expanded-layer estimate above which a batch is risky
+    var boardInfo = [];           // { node, layers, play, rows }
+    var fullIndex = null;         // id → node, over the whole file
+    var boardListEl = document.getElementById('board-list');
+    var boardSumEl  = document.getElementById('board-sum');
+    var optSkipRows = document.getElementById('opt-skip-rows');
+    var optPerPage  = document.getElementById('opt-per-page');
+
+    function countNodes(n) {
+      var c = 1;
+      if (Array.isArray(n.children)) for (var i = 0; i < n.children.length; i++) c += countNodes(n.children[i]);
+      return c;
+    }
+
+    function indexAll(nodes, map) {
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        if (!n || typeof n !== 'object') continue;
+        if (n.id != null && !map.has(n.id)) map.set(n.id, n);
+        if (Array.isArray(n.children)) indexAll(n.children, map);
+      }
+    }
+
+    function buildBoardList() {
+      fullIndex = new Map();
+      indexAll(penData.children, fullIndex);
+      boardInfo = penData.children.map(function(b) {
+        var kids = Array.isArray(b.children) ? b.children : [];
+        return {
+          node: b,
+          layers: countNodes(b),
+          play: kids.filter(function(k) { return /^Play · /.test(k.name || ''); }).length,
+          rows: kids.filter(function(k) { return /^Row · /.test(k.name || ''); }).length,
+        };
+      });
+      boardListEl.innerHTML = '';
+      boardInfo.forEach(function(info, i) {
+        var lab = document.createElement('label');
+        var cb = document.createElement('input');
+        cb.type = 'checkbox'; cb.dataset.index = i; cb.addEventListener('change', updateSum);
+        var name = document.createElement('span');
+        name.textContent = info.node.name || ('Board ' + (i + 1));
+        var cnt = document.createElement('span');
+        cnt.className = 'count';
+        cnt.textContent = info.layers.toLocaleString() + (info.play ? ' · ' + info.play + ' play' : '');
+        lab.appendChild(cb); lab.appendChild(name); lab.appendChild(cnt);
+        boardListEl.appendChild(lab);
+      });
+      document.getElementById('boards-wrap').style.display = 'block';
+      updateSum();
+    }
+
+    function selectedIndexes() {
+      return Array.prototype.filter.call(boardListEl.querySelectorAll('input'), function(cb) { return cb.checked; })
+        .map(function(cb) { return +cb.dataset.index; });
+    }
+
+    /** Layers in the picked boards; components roughly double it once expanded. */
+    function updateSum() {
+      var sel = selectedIndexes();
+      var layers = sel.reduce(function(s, i) { return s + boardInfo[i].layers; }, 0);
+      var est = layers * 2;
+      boardSumEl.textContent = sel.length ? sel.length + ' board' + (sel.length > 1 ? 's' : '') + ' · ~' + est.toLocaleString() + ' layers' : 'none picked';
+      boardSumEl.className = 'sum' + (est > HEAVY ? ' heavy' : '');
+      checkReady();
+    }
+
+    document.getElementById('btn-all').addEventListener('click', function() {
+      boardListEl.querySelectorAll('input').forEach(function(cb) { cb.checked = true; }); updateSum();
+    });
+    document.getElementById('btn-none').addEventListener('click', function() {
+      boardListEl.querySelectorAll('input').forEach(function(cb) { cb.checked = false; }); updateSum();
+    });
+
+    /** Every component id a subtree uses (instances, nested replacements). */
+    function collectRefs(o, out) {
+      if (Array.isArray(o)) { for (var i = 0; i < o.length; i++) collectRefs(o[i], out); return; }
+      if (!o || typeof o !== 'object') return;
+      if (o.type === 'ref' && typeof o.ref === 'string') out.add(o.ref);
+      for (var k in o) if (o[k] && typeof o[k] === 'object') collectRefs(o[k], out);
+    }
+
+    /** The picked boards, plus the components they use, as a small .pen-shaped payload. */
+    function buildPayload(sel, skipRows) {
+      var children = sel.map(function(i) {
+        var b = boardInfo[i].node;
+        if (!skipRows || !Array.isArray(b.children) || !boardInfo[i].rows) return b;
+        var copy = Object.assign({}, b);
+        copy.children = b.children.filter(function(k) { return !/^Row · /.test(k.name || ''); });
+        return copy;
+      });
+      var inPayload = new Set();
+      indexAll(children, { has: function(id) { return inPayload.has(id); }, set: function(id) { inPayload.add(id); } });
+      var needed = new Set(), defs = [], queue = [];
+      collectRefs(children, needed);
+      needed.forEach(function(id) { queue.push(id); });
+      var seen = new Set();
+      while (queue.length) {
+        var id = queue.shift();
+        if (seen.has(id)) continue;
+        seen.add(id);
+        var comp = fullIndex.get(id);
+        if (!comp) continue;
+        if (!inPayload.has(id)) defs.push(comp);
+        var more = new Set();
+        collectRefs(comp, more);
+        more.forEach(function(r) { if (!seen.has(r)) queue.push(r); });
+      }
+      return { version: penData.version, themes: penData.themes, variables: penData.variables, children: children, defs: defs };
+    }
+
+    function checkReady() { btnImport.disabled = btnRepair.disabled = !penData || !selectedIndexes().length; }
     function setStatus(msg, type) { statusEl.textContent = msg; statusEl.className = type || ''; }
     function setProgress(label, pct) {
       progressWrap.style.display = 'block';
@@ -204,117 +390,135 @@
     btnImport.addEventListener('click', function() {
       if (!penData) return;
       btnImport.disabled = true;
-      btnCancel.disabled = true;
       setStatus('');
-      doImport().catch(function(err) {
-        progressWrap.style.display = 'none';
-        setStatus('Error: ' + err.message, 'error');
-        btnImport.disabled = false;
-        btnCancel.disabled = false;
-      });
+      setProgress('Preparing the picked boards…', 2);
+      var payload = buildPayload(selectedIndexes(), optSkipRows.checked);
+      send({ type: 'import_start', pen: payload, options: { perPage: optPerPage.checked } });
     });
 
-    async function doImport() {
-      // Build filename → File lookup
-      var fileMap = {};
-      imageFiles.forEach(function(f) { fileMap[f.name] = f; });
+    // ── Repair ────────────────────────────────────────────────────────────────
+    // Whole boards are sent (no row skipping): the page holds what an earlier
+    // import built, and the plugin walks it side by side with the .pen copy.
+    btnRepair.addEventListener('click', function() {
+      if (!penData) return;
+      btnImport.disabled = btnRepair.disabled = true;
+      setStatus('');
+      setProgress('Preparing the picked boards…', 2);
+      send({ type: 'repair_start', pen: buildPayload(selectedIndexes(), false) });
+    });
 
-      // Collect every asset reference in the pen tree
-      var localImageNames = new Set();   // e.g. "foo.png"
-      var remoteImageUrls = new Set();   // e.g. "https://…"
-      var iconKeys        = new Set();   // e.g. "lucide/globe"
-      collectRefs(penData.children || [], localImageNames, remoteImageUrls, iconKeys);
+    /** The plugin has expanded the design and lists the exact assets it needs. */
+    async function streamAssets(images, icons) {
+      var total = Math.max(images.length + icons.length, 1);
+      var done = 0;
 
-      var totalImages = countMatching(localImageNames, fileMap) + remoteImageUrls.size;
-      var totalIcons  = iconKeys.size;
-      var totalAssets = totalImages + totalIcons;
-      var sent = 0;
-
-      // ── Tell the plugin what's coming ──────────────────────────────────────
-      send({ type: 'import_start', pen: penData, totalAssets: totalAssets });
-
-      // ── Stream local images ────────────────────────────────────────────────
-      var localArr = Array.from(localImageNames);
-      for (var i = 0; i < localArr.length; i++) {
-        var name = localArr[i];
-        var file = fileMap[name];
-        if (!file) { console.warn('Image not in folder:', name); continue; }
-        setProgress('Image ' + (sent + 1) + ' / ' + totalAssets + ' — ' + name,
-                    Math.round((sent / Math.max(totalAssets, 1)) * 85));
+      for (var i = 0; i < images.length; i++) {
+        var url = images[i];
+        setProgress('Image ' + (done + 1) + ' / ' + total + ' — ' + shortName(url), Math.round(4 + (done / total) * 6));
         try {
-          var bytes = await readFileBytes(file);
-          send({ type: 'image', name: name, bytes: bytes });
-        } catch(e) { console.warn('Read failed:', name, e); }
-        sent++;
+          var bytes = await loadImageBytes(url);
+          if (bytes) send({ type: 'image', name: url, bytes: bytes });
+        } catch (e) {
+          console.warn('Image could not be loaded:', url, String(e && e.message || e));
+        }
+        done++;
         await tick();
       }
 
-      // ── Fetch remote images ────────────────────────────────────────────────
-      var remoteArr = Array.from(remoteImageUrls);
-      for (var j = 0; j < remoteArr.length; j++) {
-        var url = remoteArr[j];
-        setProgress('Remote image ' + (sent + 1) + ' / ' + totalAssets + '…',
-                    Math.round((sent / Math.max(totalAssets, 1)) * 85));
-        try {
-          var remoteBytes = await fetchBytes(url);
-          send({ type: 'image', name: url, bytes: remoteBytes });
-        } catch(e) { console.warn('Fetch failed:', url, e); }
-        sent++;
-        await tick();
-      }
-
-      // ── Fetch icon SVGs from Lucide CDN ────────────────────────────────────
-      var iconArr = Array.from(iconKeys);
-      for (var k = 0; k < iconArr.length; k++) {
-        var iconKey = iconArr[k];           // "lucide/globe"
-        var parts   = iconKey.split('/');
-        var family  = parts[0];             // "lucide"
-        var iname   = parts[1];             // "globe"
-        setProgress('Icon ' + (sent + 1) + ' / ' + totalAssets + ' — ' + iconKey,
-                    Math.round((sent / Math.max(totalAssets, 1)) * 85));
-        try {
-          var svgString = await fetchIconSvg(family, iname);
-          send({ type: 'icon', key: iconKey, svgString: svgString });
-        } catch(e) { console.warn('Icon fetch failed:', iconKey, e); }
-        sent++;
-        await tick();
-      }
-
-      // ── Signal done ────────────────────────────────────────────────────────
-      setProgress('Building Figma nodes…', 92);
-      send({ type: 'import_end' });
-    }
-
-    // ── Tree scanner ──────────────────────────────────────────────────────────
-    function collectRefs(nodes, localSet, remoteSet, iconSet) {
-      for (var i = 0; i < nodes.length; i++) {
-        var n = nodes[i];
-        // Image fills
-        var fill = n.fill;
-        if (fill && typeof fill === 'object' && fill.type === 'image' && fill.url) {
-          var url = fill.url;
-          if (url.indexOf('http://') === 0 || url.indexOf('https://') === 0) {
-            remoteSet.add(url);
-          } else {
-            localSet.add(url.replace(/^\.\/images\//, '').replace(/^images\//, ''));
+      // Icons: a few in parallel, each sent as soon as it arrives
+      var queue = icons.slice();
+      async function worker() {
+        while (queue.length) {
+          var spec = queue.shift();
+          setProgress('Icon ' + (done + 1) + ' / ' + total + ' — ' + spec.name, Math.round(4 + (done / total) * 6));
+          try {
+            var svg = await fetchIconSvg(spec);
+            send({ type: 'icon', key: spec.key, svg: svg });
+          } catch (e) {
+            console.warn('Icon could not be fetched:', spec.key, String(e && e.message || e));
           }
+          done++;
         }
-        // Icons
-        if (n.type === 'icon_font' && n.iconFontName) {
-          var family = n.iconFontFamily || 'lucide';
-          iconSet.add(family + '/' + n.iconFontName);
-        }
-        if (n.children) collectRefs(n.children, localSet, remoteSet, iconSet);
       }
+      await Promise.all([worker(), worker(), worker(), worker(), worker(), worker()]);
+
+      send({ type: 'assets_done' });
     }
 
-    function countMatching(nameSet, fileMap) {
-      var count = 0;
-      nameSet.forEach(function(n) { if (fileMap[n]) count++; });
-      return count;
+    function shortName(url) {
+      if (/^data:/i.test(url)) return 'embedded image';
+      return url.split('?')[0].split('/').pop();
     }
 
-    // ── Fetch helpers ─────────────────────────────────────────────────────────
+    // ── Image loading ─────────────────────────────────────────────────────────
+    function normUrl(url) {
+      var u = String(url).trim();
+      if (/^(https?:|data:)/i.test(u)) return u;
+      return u.replace(/\\/g, '/').replace(/^(\.\/)+/, '');
+    }
+
+    async function loadImageBytes(url) {
+      var bytes;
+      if (/^data:/i.test(url)) bytes = dataUrlBytes(url);
+      else if (/^https?:/i.test(url)) bytes = await fetchBytes(url);
+      else {
+        var file = findLocalFile(url);
+        if (!file) {
+          console.warn('Image not in the selected folder:', url);
+          return null;
+        }
+        bytes = await readFileBytes(file);
+      }
+      return normaliseImage(bytes, url);
+    }
+
+    // Figma decodes PNG, JPEG and GIF only, and very large images cost memory:
+    // WebP (and anything wider or taller than MAX_SIDE) is redrawn as PNG.
+    var MAX_SIDE = 2048;
+    function isWebp(b) {
+      return b && b.length > 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+             b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50;
+    }
+    function isSvg(b) {
+      var head = new TextDecoder().decode(b.subarray(0, Math.min(b.length, 256))).trim().toLowerCase();
+      return head.indexOf('<svg') >= 0 || head.indexOf('<?xml') === 0;
+    }
+    async function normaliseImage(bytes, url) {
+      if (!bytes || isSvg(bytes)) return bytes;
+      var bmp;
+      try { bmp = await createImageBitmap(new Blob([bytes])); } catch (_) { return bytes; }
+      var big = Math.max(bmp.width, bmp.height) > MAX_SIDE;
+      if (!isWebp(bytes) && !big) { bmp.close && bmp.close(); return bytes; }
+      var s = big ? MAX_SIDE / Math.max(bmp.width, bmp.height) : 1;
+      var w = Math.max(1, Math.round(bmp.width * s)), h = Math.max(1, Math.round(bmp.height * s));
+      var canvas = (typeof OffscreenCanvas !== 'undefined') ? new OffscreenCanvas(w, h)
+                 : Object.assign(document.createElement('canvas'), { width: w, height: h });
+      canvas.getContext('2d').drawImage(bmp, 0, 0, w, h);
+      bmp.close && bmp.close();
+      var blob = canvas.convertToBlob ? await canvas.convertToBlob({ type: 'image/png' })
+               : await new Promise(function(r) { canvas.toBlob(r, 'image/png'); });
+      return new Uint8Array(await blob.arrayBuffer());
+    }
+
+    /** Path inside the picked folder (without the folder's own name). */
+    function relPath(f) {
+      var p = (f.webkitRelativePath || f.name).split('/');
+      return p.length > 1 ? p.slice(1).join('/') : p[0];
+    }
+
+    /** Exact relative path first, then a matching path suffix, then the bare file name. */
+    function findLocalFile(url) {
+      var want = normUrl(url);
+      try { want = decodeURIComponent(want); } catch (_) {}
+      want = want.replace(/^(\.\.\/)+/, '');
+      var i;
+      for (i = 0; i < imageFiles.length; i++) if (relPath(imageFiles[i]) === want) return imageFiles[i];
+      for (i = 0; i < imageFiles.length; i++) if (('/' + relPath(imageFiles[i])).slice(-(want.length + 1)) === '/' + want) return imageFiles[i];
+      var base = want.split('/').pop();
+      for (i = 0; i < imageFiles.length; i++) if (imageFiles[i].name === base) return imageFiles[i];
+      return null;
+    }
+
     function readFileBytes(file) {
       return new Promise(function(resolve, reject) {
         var reader = new FileReader();
@@ -325,16 +529,50 @@
     }
 
     async function fetchBytes(url) {
-      var res = await fetch(url);
+      var res;
+      try {
+        res = await fetch(url);
+      } catch (e) {
+        var host = url.split('/').slice(0, 3).join('/');
+        throw new Error('blocked or offline — add ' + host + ' to networkAccess.allowedDomains in manifest.json');
+      }
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return new Uint8Array(await res.arrayBuffer());
     }
 
-    async function fetchIconSvg(family, name) {
-      // Lucide icons are available on jsDelivr as plain SVG files
-      var cdnUrl = 'https://cdn.jsdelivr.net/npm/lucide-static@latest/icons/' + name + '.svg';
-      var res = await fetch(cdnUrl);
-      if (!res.ok) throw new Error('HTTP ' + res.status + ' for icon ' + name);
+    function dataUrlBytes(url) {
+      var comma = url.indexOf(',');
+      var meta = url.slice(5, comma);
+      var payload = url.slice(comma + 1);
+      if (/;base64/i.test(meta)) {
+        var bin = atob(payload);
+        var bytes = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+      }
+      return new TextEncoder().encode(decodeURIComponent(payload));
+    }
+
+    // ── Icons ─────────────────────────────────────────────────────────────────
+    function iconUrl(spec) {
+      var lib = String(spec.library || 'lucide').toLowerCase();
+      var name = encodeURIComponent(spec.name);
+      if (lib === 'lucide')  return 'https://cdn.jsdelivr.net/npm/lucide-static@latest/icons/' + name + '.svg';
+      if (lib === 'feather') return 'https://cdn.jsdelivr.net/npm/feather-icons@4/dist/icons/' + name + '.svg';
+      if (lib === 'phosphor') return 'https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2/assets/regular/' + name + '.svg';
+      if (lib.indexOf('material symbols') === 0) {
+        var style = lib.indexOf('rounded') >= 0 ? 'rounded' : lib.indexOf('sharp') >= 0 ? 'sharp' : 'outlined';
+        var weight = Math.min(700, Math.max(100, Math.round((spec.weight || 400) / 100) * 100));
+        return 'https://cdn.jsdelivr.net/npm/@material-symbols/svg-' + weight + '@latest/' + style + '/' + name + '.svg';
+      }
+      return null;
+    }
+
+    async function fetchIconSvg(spec) {
+      var url = iconUrl(spec);
+      if (!url) throw new Error('unsupported icon library "' + spec.library + '"');
+      var res = await fetch(url);
+      if (!res.ok) throw new Error('HTTP ' + res.status + ' (' + url + ')');
       return await res.text();
     }
 
@@ -367,22 +605,45 @@
       if (level === 'error' && !logOpen) toggleLog();
     }
 
+    // UI-side warnings go to the same panel
+    (function() {
+      var _warn = console.warn.bind(console);
+      console.warn = function() {
+        _warn.apply(console, arguments);
+        appendLog('warn', Array.prototype.map.call(arguments, String).join(' '));
+      };
+    })();
+
     // ── Messages from plugin ──────────────────────────────────────────────────
     window.onmessage = function(event) {
       var msg = event.data.pluginMessage;
       if (!msg) return;
-      if (msg.type === 'done') {
+      if (msg.type === 'assets_needed') {
+        streamAssets(msg.images || [], msg.icons || []).catch(function(err) {
+          console.warn('Asset loading failed:', String(err && err.message || err));
+          send({ type: 'assets_done' });
+        });
+      } else if (msg.type === 'done') {
         progressWrap.style.display = 'none';
-        setStatus('✅ Import complete!', 'success');
-        btnImport.disabled = false;
-        btnCancel.disabled = false;
+        var s = msg.stats || {};
+        var text;
+        if (s.repair) {
+          text = '✅ Fixed ' + (s.fixed || 0) + ' grey image' + (s.fixed === 1 ? '' : 's') + ' in ' + (s.boards || 0) + ' board' + (s.boards === 1 ? '' : 's') + ' on this page.';
+          if (s.missing) text += ' ' + s.missing + ' still grey — those files are not in the chosen folder (see the console log).';
+          if (s.notFound && s.notFound.length) text += ' Not on this page: ' + s.notFound.slice(0, 3).join(', ') + (s.notFound.length > 3 ? ' and ' + (s.notFound.length - 3) + ' more' : '') + '.';
+        } else {
+          text = '✅ Imported ' + (s.layers || 0) + ' layers in ' + (s.boards || 0) + ' top-level frame' + (s.boards === 1 ? '' : 's') + '.';
+          if (s.failed) text += ' ' + s.failed + ' layer' + (s.failed === 1 ? '' : 's') + ' failed.';
+          if (s.warnings) text += ' ' + s.warnings + ' kind' + (s.warnings === 1 ? '' : 's') + ' of warning — see the console log.';
+        }
+        setStatus(text, 'success');
+        checkReady();
       } else if (msg.type === 'progress') {
         setProgress(msg.label || 'Working…', msg.pct || 0);
       } else if (msg.type === 'error') {
         progressWrap.style.display = 'none';
         setStatus('Error: ' + msg.message, 'error');
-        btnImport.disabled = false;
-        btnCancel.disabled = false;
+        checkReady();
       } else if (msg.type === 'log') {
         appendLog(msg.level, msg.text);
       }
