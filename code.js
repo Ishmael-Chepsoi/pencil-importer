@@ -2,17 +2,24 @@
 // Pencil (.pen) Importer — Figma Plugin
 // Follows the .pen 2.x schema (pen-schema.md ships with the Pencil editor).
 // Nodes:   frame, group, rectangle, ellipse, polygon, path, text, icon,
-//          ref (component instances, expanded inline with their overrides),
-//          note / prompt / context, browser / script placeholders
-// Fills:   colour, $variables (with themes), linear / radial / angular
-//          gradients, image fills (cover / contain / stretch + crop)
+//          ref (component instances), note / prompt / context,
+//          browser / script placeholders
+// Fills:   colour, linear / radial / angular gradients, image fills
+//          (cover / contain / stretch + crop)
+// Variables: a "Pencil variables" collection with one mode per theme
+//          (e.g. Day / Night), linked to colours, sizes, spacing, radius,
+//          strokes, shadows and text; frames with their own theme get that
+//          mode. Turned off, every $variable is copied in as its value.
+// Components: reusable nodes become main components on a "Pencil
+//          components" page and refs become linked instances, with their
+//          overrides set on the instance. Turned off, refs are expanded.
 // Layout:  horizontal (default) / vertical / none, fit_content,
 //          fill_container, absolute positioning, padding, gap, alignment
 // Props:   corner radius, strokes (incl. per side), shadows, blurs,
 //          opacity, rotation, visibility (enabled)
 // ─────────────────────────────────────────────────────────────────────────────
 
-figma.showUI(__html__, { width: 360, height: 680, title: 'Pencil Importer' });
+figma.showUI(__html__, { width: 360, height: 760, title: 'Pencil Importer' });
 
 // ── Forward console output to the UI panel ────────────────────────────────
 (function() {
@@ -176,6 +183,7 @@ function reportWarnings() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function runImport(boards, ctx, images, icons, fontReqs, options) {
+  options = options || {};
   B = {
     images: images,
     icons: icons,
@@ -185,14 +193,26 @@ async function runImport(boards, ctx, images, icons, fontReqs, options) {
     cropFixups: [],
     layers: 0,
     failed: 0,
+    rootCtx: ctx,
+    // Figma variables (setupVariables)
+    vars: null, varById: {}, collection: null, modeIds: {}, modeAxes: [], allAxes: [], fieldOk: {},
+    // Figma components (setupComponentPage)
+    components: !!options.components, compIndex: new Map(), building: {}, compPage: null, compCursor: null,
+    stats: { variables: 0, modes: 0, components: 0, instances: 0, plain: 0 },
   };
-  options = options || {};
 
   // 1. Resolve every font the boards use against what Figma has, then load them
   progress('Loading fonts…', 10);
   B.fonts = await prepareFonts(fontReqs);
 
-  // 2. Expand, build and release one board at a time (optionally one page each)
+  // 2. Variables and the components page (later batches reuse both)
+  if (options.variables) {
+    progress('Creating variables…', 12);
+    await setupVariables(ctx);
+  }
+  if (B.components) await setupComponentPage();
+
+  // 3. Build and release one board at a time (optionally one page each)
   var created = [];
   var lastPage = figma.currentPage;
   for (var i = 0; i < boards.length; i++) {
@@ -207,7 +227,8 @@ async function runImport(boards, ctx, images, icons, fontReqs, options) {
       lastPage = page;
       created = [];   // only zoom to what is on the page left open at the end
     }
-    var n = expandTree([raw], ctx, 0)[0];
+    // With components on, refs become instances as they are built; otherwise expand them first
+    var n = B.components ? raw : expandTree([raw], ctx, 0)[0];
     if (!n) continue;
     var node = createNode(n, ctx, null);
     n = null;   // let the expanded copy go before the next board
@@ -224,11 +245,15 @@ async function runImport(boards, ctx, images, icons, fontReqs, options) {
     try { figma.commitUndo(); } catch (_) {}
   }
 
-  // 3. Clean up and zoom
+  // 4. Clean up and zoom
   removeIconTemplates();
   if (created.length > 0) figma.viewport.scrollAndZoomIntoView(created);
   figma.notify('✅ Pencil import complete — ' + B.layers + ' layers', { timeout: 4000 });
-  return { layers: B.layers, failed: B.failed, boards: boards.length, warnings: Object.keys(_warnings).length };
+  var st = B.stats;
+  return {
+    layers: B.layers, failed: B.failed, boards: boards.length, warnings: Object.keys(_warnings).length,
+    variables: st.variables, modes: st.modes, components: st.components, instances: st.instances, plain: st.plain,
+  };
 }
 
 function removeIconTemplates() {
@@ -378,7 +403,7 @@ function makeContext(pen) {
   indexNodes(pen.children, index);
   // Components the picked boards use but that live on other boards
   if (Array.isArray(pen.defs)) indexNodes(pen.defs, index);
-  return { vars: pen.variables || {}, theme: theme, index: index };
+  return { vars: pen.variables || {}, theme: theme, themes: themes, index: index };
 }
 
 function indexNodes(nodes, index) {
@@ -393,7 +418,7 @@ function indexNodes(nodes, index) {
 /** A node's `theme` applies to its whole subtree. */
 function withTheme(ctx, n) {
   if (!n.theme || typeof n.theme !== 'object') return ctx;
-  return { vars: ctx.vars, index: ctx.index, theme: Object.assign({}, ctx.theme, n.theme) };
+  return Object.assign({}, ctx, { theme: Object.assign({}, ctx.theme, n.theme) });
 }
 
 /** Resolves "$name" references (recursively, theme-aware). Other values pass through. */
@@ -451,6 +476,286 @@ function str(value, ctx) {
 
 function deepClone(v) {
   return v == null ? v : JSON.parse(JSON.stringify(v));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FIGMA VARIABLES
+// The file's variables become one "Pencil variables" collection with a mode
+// per theme combination (one axis such as Day / Night gives two modes); a
+// value that points at another variable becomes an alias. Nodes are then
+// linked to the variable instead of getting its value (varFor, bindField),
+// and a node with its own `theme` gets that mode. Later batches reuse the
+// collection and its modes by name. Where the Figma plan refuses a mode,
+// nodes in that theme get plain values (ctx.noBind).
+// ─────────────────────────────────────────────────────────────────────────────
+
+var VAR_COLLECTION = 'Pencil variables';
+var VAR_TYPES = { color: 'COLOR', number: 'FLOAT', string: 'STRING', boolean: 'BOOLEAN' };
+var PROBE_NAME = 'pencil-import-probe';
+
+async function setupVariables(ctx) {
+  var defs = ctx.vars || {};
+  var names = Object.keys(defs);
+  if (!names.length) return;
+
+  var themes = ctx.themes || {};
+  var axes = Object.keys(themes).filter(function(a) { return Array.isArray(themes[a]) && themes[a].length; });
+  var modeAxes = axes;
+  var combos = themeCombos(themes, axes, ctx.theme);
+  if (combos.length > 16) {
+    warn('Too many theme combinations for Figma modes: only the first theme axis became modes', axes.slice(1).join(', '));
+    modeAxes = axes.slice(0, 1);
+    combos = themeCombos(themes, modeAxes, ctx.theme);
+  }
+  B.allAxes = axes;
+  B.modeAxes = modeAxes;
+
+  var cols = await figma.variables.getLocalVariableCollectionsAsync();
+  var col = cols.filter(function(c) { return c.name === VAR_COLLECTION; })[0];
+  var isNew = !col;
+  if (isNew) col = figma.variables.createVariableCollection(VAR_COLLECTION);
+  B.collection = col;
+
+  combos.forEach(function(t, i) {
+    var name = modeAxes.map(function(a) { return t[a]; }).join(' · ') || 'Default';
+    var found = col.modes.filter(function(m) { return m.name === name; })[0];
+    var id = found ? found.modeId : null;
+    if (!id && isNew && i === 0) {
+      id = col.modes[0].modeId;   // the new collection's "Mode 1" becomes the default theme
+      col.renameMode(id, name);
+    }
+    if (!id) {
+      try { id = col.addMode(name); }
+      catch (e) { warn('Your Figma plan allows fewer modes than the file has themes; boards in these themes get fixed values', name); }
+    }
+    if (id) B.modeIds[modeKey(t)] = id;
+  });
+
+  var existing = {};
+  (await figma.variables.getLocalVariablesAsync()).forEach(function(v) {
+    if (v.variableCollectionId === col.id) existing[v.name] = v;
+  });
+  if (existing[PROBE_NAME]) existing[PROBE_NAME].remove();   // left by an interrupted run
+
+  // 1. Every variable first, so an alias can point at any of them
+  B.vars = {};
+  names.forEach(function(name) {
+    var def = defs[name];
+    var type = VAR_TYPES[def && def.type] || inferVarType(def);
+    if (!type) {
+      warn('Variable of unknown type kept as fixed values', name);
+      return;
+    }
+    var fname = String(name).replace(/[.{}]/g, '_');
+    var v = existing[fname];
+    try {
+      if (v && v.resolvedType !== type) {
+        warn('The file already has a variable with this name but another type; its values stay fixed', name);
+        return;
+      }
+      if (!v) {
+        v = figma.variables.createVariable(fname, col, type);
+        if (type === 'COLOR') v.scopes = ['ALL_FILLS', 'STROKE_COLOR', 'EFFECT_COLOR'];
+      }
+    } catch (e) {
+      warn('Variable could not be created; its values stay fixed', name + ': ' + (e && e.message || e));
+      return;
+    }
+    B.vars[name] = v;
+    B.varById[v.id] = v;
+  });
+
+  // 2. Its value in each mode (an alias where it points at another variable)
+  names.forEach(function(name) {
+    var v = B.vars[name];
+    if (!v) return;
+    combos.forEach(function(t) {
+      var modeId = B.modeIds[modeKey(t)];
+      if (!modeId) return;
+      var raw = themedValue(defs[name], t);
+      try {
+        v.setValueForMode(modeId, figmaValue(name, raw, v.resolvedType, ctx, t, true));
+      } catch (e) {
+        // e.g. an alias loop: fall back to the value itself
+        try { v.setValueForMode(modeId, figmaValue(name, raw, v.resolvedType, ctx, t, false)); }
+        catch (e2) { warn('Variable value could not be set', name + ': ' + (e2 && e2.message || e2)); }
+      }
+    });
+  });
+  B.stats.variables = Object.keys(B.vars).length;
+  B.stats.modes = Object.keys(B.modeIds).length;
+  probeFields(col);
+}
+
+/** Every combination of the given axes' values; other axes keep their default. */
+function themeCombos(themes, axes, defaults) {
+  var combos = [Object.assign({}, defaults)];
+  axes.forEach(function(a) {
+    var next = [];
+    combos.forEach(function(c) {
+      themes[a].forEach(function(val) {
+        var t = Object.assign({}, c);
+        t[a] = val;
+        next.push(t);
+      });
+    });
+    combos = next;
+  });
+  return combos;
+}
+
+function modeKey(theme) {
+  return B.modeAxes.map(function(a) { return String(theme[a]); }).join('\u0001');
+}
+
+/** The Figma mode for a theme, or null when it has none. */
+function modeFor(theme) {
+  var def = B.rootCtx.theme;
+  for (var i = 0; i < B.allAxes.length; i++) {
+    var a = B.allAxes[i];
+    if (B.modeAxes.indexOf(a) < 0 && theme[a] !== def[a]) return null;   // an axis that is not a mode
+  }
+  return B.modeIds[modeKey(theme)] || null;
+}
+
+function themedValue(def, theme) {
+  var v = (def && typeof def === 'object' && !Array.isArray(def) && 'value' in def) ? def.value : def;
+  return Array.isArray(v) ? pickThemed(v, theme) : v;
+}
+
+function inferVarType(def) {
+  var v = themedValue(def, {});
+  if (typeof v === 'boolean') return 'BOOLEAN';
+  if (typeof v === 'number') return 'FLOAT';
+  if (typeof v === 'string') return parseColor(v) ? 'COLOR' : 'STRING';
+  return null;
+}
+
+/** A Pencil variable value as Figma's, for one mode. */
+function figmaValue(name, raw, type, ctx, theme, allowAlias) {
+  if (allowAlias && typeof raw === 'string' && raw.charAt(0) === '$' && raw.slice(1) !== name) {
+    var other = hasOwn.call(B.vars, raw.slice(1)) ? B.vars[raw.slice(1)] : null;
+    if (other && other.resolvedType === type) return figma.variables.createVariableAlias(other);
+  }
+  var lit = resolve(raw, { vars: ctx.vars, theme: theme, index: ctx.index });
+  if (type === 'COLOR') {
+    var c = parseColor(lit);
+    if (!c) throw new Error('not a colour: ' + lit);
+    return { r: c.r, g: c.g, b: c.b, a: c.a };
+  }
+  if (type === 'FLOAT') {
+    var n = typeof lit === 'number' ? lit : Number(lit);
+    if (!isFinite(n)) throw new Error('not a number: ' + lit);
+    return n;
+  }
+  if (type === 'BOOLEAN') return lit === true || lit === 'true';
+  return lit == null ? '' : String(lit);
+}
+
+/**
+ * Checks once per import that Figma links a variable on the fields whose
+ * units could differ from Pencil's (opacity 0–1, font size and letter
+ * spacing in px, font family), with a throwaway variable and layer.
+ */
+function probeFields(col) {
+  var modes = Object.keys(B.modeIds).map(function(k) { return B.modeIds[k]; });
+  if (!modes.length) return;
+  function probe(field, type, value, make, check) {
+    var v = null, node = null, ok = false;
+    try {
+      v = figma.variables.createVariable(PROBE_NAME, col, type);
+      modes.forEach(function(m) { v.setValueForMode(m, value); });
+      node = make();
+      node.setBoundVariable(field, v);
+      ok = boundId(node, field) === v.id && check(node);
+    } catch (_) {
+      ok = false;
+    }
+    if (node && !node.removed) node.remove();
+    if (v) try { v.remove(); } catch (_) {}
+    B.fieldOk[field] = ok;
+  }
+  function text() {
+    var t = figma.createText();
+    t.fontName = { family: 'Inter', style: 'Regular' };
+    t.characters = 'Ag';
+    return t;
+  }
+  probe('opacity', 'FLOAT', 0.5, function() { return figma.createRectangle(); },
+    function(n) { return Math.abs(n.opacity - 0.5) < 0.01; });
+  probe('fontSize', 'FLOAT', 21, text, function(n) { return n.fontSize === 21; });
+  probe('letterSpacing', 'FLOAT', 2, text, function(n) {
+    var ls = n.letterSpacing;
+    return !!ls && ls.unit === 'PIXELS' && Math.abs(ls.value - 2) < 0.01;
+  });
+  probe('fontFamily', 'STRING', 'Inter', text, function(n) { return n.fontName.family === 'Inter'; });
+}
+
+var FIELD_TYPES = { visible: 'BOOLEAN', characters: 'STRING', fontFamily: 'STRING' };
+
+/** The Figma variable a raw "$name" value links to (null: use the value). */
+function varFor(raw, ctx, type) {
+  if (!B || !B.vars || ctx.noBind || typeof raw !== 'string' || raw.charAt(0) !== '$') return null;
+  var v = hasOwn.call(B.vars, raw.slice(1)) ? B.vars[raw.slice(1)] : null;
+  return v && v.resolvedType === type ? v : null;
+}
+
+/** Links a node field to the variable behind `raw`; the value already set stays if it can't. */
+function bindField(node, field, raw, ctx) {
+  var v = varFor(raw, ctx, FIELD_TYPES[field] || 'FLOAT');
+  if (!v) return;
+  if (B.fieldOk[field] === false) {
+    warn('Figma does not take a variable here, so these values stay fixed', field);
+    return;
+  }
+  try {
+    node.setBoundVariable(field, v);
+  } catch (e) {
+    warn('A variable could not be linked, so its value stays fixed', field + ' ← ' + raw);
+  }
+}
+
+function bindPaint(paint, v) {
+  if (!v) return paint;
+  try {
+    // The variable carries the alpha, so the paint itself stays opaque
+    return figma.variables.setBoundVariableForPaint(Object.assign({}, paint, { opacity: 1 }), 'color', v);
+  } catch (e) {
+    warn('A colour variable could not be linked, so its value stays fixed', v.name);
+    return paint;
+  }
+}
+
+function bindEffect(effect, field, raw, ctx, type) {
+  var v = varFor(raw, ctx, type);
+  if (!v) return effect;
+  try {
+    return figma.variables.setBoundVariableForEffect(effect, field, v);
+  } catch (e) {
+    warn('A shadow variable could not be linked, so its value stays fixed', field + ' ← ' + raw);
+    return effect;
+  }
+}
+
+/** Sets fills / strokes; if Figma refuses variables on gradient stops, they get plain colours. */
+function assignPaints(node, prop, paints) {
+  try {
+    node[prop] = paints;
+    return;
+  } catch (e) {
+    if (!paints.some(hasStopVars)) throw e;
+  }
+  node[prop] = paints.map(function(p) {
+    if (!hasStopVars(p)) return p;
+    return Object.assign({}, p, { gradientStops: p.gradientStops.map(function(s) {
+      return { position: s.position, color: s.color };
+    }) });
+  });
+  warn('Gradient colours could not be linked to variables (fixed colours kept)');
+}
+
+function hasStopVars(p) {
+  return !!p && Array.isArray(p.gradientStops) && p.gradientStops.some(function(s) { return !!s.boundVariables; });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -580,6 +885,301 @@ function applyOverrides(children, desc, byName, ctx, depth) {
     out.push(n);
   }
   return out;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FIGMA COMPONENTS
+// A reusable node becomes a main component on the "Pencil components" page
+// the first time it is used. Each ref becomes an instance: the ref is also
+// built as a plain copy (instantiate + createNode, as with components off),
+// and the instance is made to look like it, layer by layer (syncTree), so
+// only real differences become overrides. When an override changes what is
+// inside (a replaced layer, other children, another icon), the plain copy is
+// kept instead. Components already on that page are reused by their id.
+// ─────────────────────────────────────────────────────────────────────────────
+
+var COMP_PAGE = 'Pencil components';
+var REF_BARE_KEYS = { type: 1, ref: 1, id: 1, name: 1, x: 1, y: 1, layoutPosition: 1 };
+
+async function setupComponentPage() {
+  var page = figma.root.children.filter(function(p) { return p.name === COMP_PAGE; })[0];
+  if (!page) {
+    page = figma.createPage();
+    page.name = COMP_PAGE;
+  }
+  await page.loadAsync();
+  var bottom = 0;
+  page.children.forEach(function(n) {
+    if (n.type === 'COMPONENT') {
+      var id = n.getPluginData('penId');
+      if (id) B.compIndex.set(id, n);
+    }
+    bottom = Math.max(bottom, n.y + n.height);
+  });
+  B.compPage = page;
+  B.compCursor = { x: 0, y: page.children.length ? bottom + 200 : 0, rowH: 0 };
+}
+
+function placeComponent(comp) {
+  var cur = B.compCursor;
+  if (cur.x > 0 && cur.x + comp.width > 8000) {
+    cur.x = 0;
+    cur.y += cur.rowH + 120;
+    cur.rowH = 0;
+  }
+  B.compPage.appendChild(comp);
+  comp.x = cur.x;
+  comp.y = cur.y;
+  cur.x += comp.width + 120;
+  cur.rowH = Math.max(cur.rowH, comp.height);
+}
+
+/** The main component for a reusable node, made on first use (null: use plain copies). */
+function getComponent(id, parent) {
+  if (B.compIndex.has(id)) return B.compIndex.get(id);
+  var target = B.rootCtx.index.get(id);
+  if (!target) return null;
+  var label = target.name || id;
+  if (B.building[id]) {
+    warn('Component contains itself (circular ref): kept as plain copies', label);
+    return null;
+  }
+  B.building[id] = true;
+  var comp = null, node = null;
+  try {
+    var def = Object.assign({}, target);
+    delete def.reusable;
+    delete def.x;
+    delete def.y;
+    // Built in the default theme, at the size of its first use; instances
+    // in another theme follow their frame's mode
+    node = createNode(def, B.rootCtx, parent);
+    if (node && node.type === 'INSTANCE') node = node.detachInstance();   // a variant of another component
+    if (node && node.type === 'FRAME') {
+      comp = figma.createComponentFromNode(node);
+      node = null;
+      comp.name = target.name || comp.name;
+      comp.setPluginData('penId', id);
+      placeComponent(comp);
+      B.stats.components++;
+    } else if (node) {
+      warn('Only frames become components here; uses of this one are plain copies', label);
+    }
+  } catch (e) {
+    warn('Component could not be created; its uses are plain copies', label + ': ' + (e && e.message || e));
+    comp = null;
+  }
+  if (node && !node.removed) node.remove();
+  delete B.building[id];
+  B.compIndex.set(id, comp);
+  return comp;
+}
+
+/** A ref, or a reusable node on its own board, as a linked instance (or a plain copy). */
+function createInstanceNode(n, ctx, parent) {
+  var refNode = n.reusable === true ? { type: 'ref', ref: n.id, id: n.id, name: n.name } : n;
+  var comp = getComponent(refNode.ref, parent);
+  var before = B.layers;
+  function plainCopy() {
+    var e = instantiate(refNode, ctx, {}, 0);
+    return e ? createNode(e, ctx, parent) : null;
+  }
+  if (!comp) {
+    var p = plainCopy();
+    if (p) { B.layers--; B.stats.plain++; }   // createNode counted it; the caller counts it again
+    return p;
+  }
+
+  // Nothing to override: the instance as it is
+  if (isBareRef(refNode) && !ctx.noBind && sameTheme(ctx.theme, B.rootCtx.theme) && !fillsParent(effective(refNode, ctx), ctx)) {
+    var quick = comp.createInstance();
+    if (refNode.name && refNode.name !== comp.name) quick.name = refNode.name;
+    B.stats.instances++;
+    return quick;
+  }
+
+  var copy = plainCopy();
+  if (!copy) return null;
+  var inst = comp.createInstance(), why = null;
+  try {
+    if (!syncTree(inst, copy, true)) why = 'its overrides change what is inside it';
+  } catch (e) {
+    why = String(e && e.message || e);
+  }
+  if (!why) {
+    copy.remove();
+    B.layers = before;
+    B.stats.instances++;
+    return inst;
+  }
+  inst.remove();
+  B.layers--;
+  B.stats.plain++;
+  warn('Instance kept as a plain copy', (refNode.name || refNode.id) + ' (' + why + ')');
+  return copy;
+}
+
+function isBareRef(r) {
+  for (var k in r) {
+    if (!hasOwn.call(r, k) || REF_BARE_KEYS[k]) continue;
+    if (k === 'descendants' && r.descendants && typeof r.descendants === 'object' && !Object.keys(r.descendants).length) continue;
+    return false;
+  }
+  return true;
+}
+
+function sameTheme(a, b) {
+  return Object.keys(Object.assign({}, a, b)).every(function(k) { return a[k] === b[k]; });
+}
+
+function fillsParent(n, ctx) {
+  return sizeSpec(n.width, ctx).kind === 'fill' || sizeSpec(n.height, ctx).kind === 'fill';
+}
+
+/** What a parent needs of a child (position, size, absolute): a ref's own values over its component's. */
+function effective(n, ctx) {
+  if (!B || !B.components || !n || n.type !== 'ref') return n;
+  var own = rootOverrides(n), t = ctx.index.get(n.ref), guard = 0;
+  while (t && t.type === 'ref' && guard++ < 40) {
+    own = Object.assign(rootOverrides(t), own);
+    t = ctx.index.get(t.ref);
+  }
+  if (!t) return n;
+  var m = Object.assign({}, t, own);
+  delete m.children;
+  delete m.reusable;
+  m.x = n.x;
+  m.y = n.y;
+  return m;
+}
+
+// ── Instance ← plain copy ─────────────────────────────────────────────────
+
+var FRAMEISH = { FRAME: 1, COMPONENT: 1, INSTANCE: 1 };
+// In this order: layout before padding, font before characters
+var SYNC_PROPS = ['name', 'visible', 'opacity',
+  'layoutMode', 'primaryAxisAlignItems', 'counterAxisAlignItems', 'itemSpacing',
+  'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'clipsContent', 'strokesIncludedInLayout',
+  'fills', 'strokes', 'strokeWeight', 'strokeTopWeight', 'strokeRightWeight', 'strokeBottomWeight', 'strokeLeftWeight',
+  'strokeAlign', 'strokeCap', 'strokeJoin', 'effects',
+  'topLeftRadius', 'topRightRadius', 'bottomRightRadius', 'bottomLeftRadius', 'cornerRadius',
+  'arcData', 'pointCount', 'vectorPaths',
+  'fontName', 'fontFamily', 'fontSize', 'characters', 'letterSpacing', 'lineHeight',
+  'textAlignHorizontal', 'textAlignVertical', 'textDecoration', 'hyperlink', 'textAutoResize'];
+// Fields that can carry a variable link (fontFamily is only a link, not a property)
+var BINDABLE = {
+  itemSpacing: 1, paddingTop: 1, paddingRight: 1, paddingBottom: 1, paddingLeft: 1,
+  topLeftRadius: 1, topRightRadius: 1, bottomRightRadius: 1, bottomLeftRadius: 1, cornerRadius: 1,
+  strokeWeight: 1, strokeTopWeight: 1, strokeRightWeight: 1, strokeBottomWeight: 1, strokeLeftWeight: 1,
+  opacity: 1, visible: 1, characters: 1, fontSize: 1, fontFamily: 1, letterSpacing: 1,
+};
+
+function sameKind(a, b) {
+  return a.type === b.type || (!!FRAMEISH[a.type] && !!FRAMEISH[b.type]);
+}
+
+/**
+ * Makes instance layer `dst` look like the plain copy `src`. False when
+ * their structure differs: an instance cannot add or remove layers.
+ */
+function syncTree(dst, src, isRoot) {
+  if (!sameKind(dst, src)) return false;
+  var dk = ('children' in dst && dst.children) || [];
+  var sk = ('children' in src && src.children) || [];
+  if (dk.length !== sk.length) return false;
+  syncProps(dst, src);
+  for (var i = 0; i < dk.length; i++) {
+    if (!syncTree(dk[i], sk[i], false)) return false;
+  }
+  syncGeometry(dst, src, isRoot);   // after the children, so hugging sizes are final
+  return true;
+}
+
+function syncProps(dst, src) {
+  syncModes(dst, src);
+  for (var i = 0; i < SYNC_PROPS.length; i++) {
+    var p = SYNC_PROPS[i];
+    if (BINDABLE[p] && syncBinding(dst, src, p)) continue;   // linked: the value follows the variable
+    copyProp(dst, src, p);
+  }
+}
+
+function syncGeometry(dst, src, isRoot) {
+  if (dst.type === 'GROUP') return;   // a group's box follows its children
+  copyProp(dst, src, 'rotation');
+  var bw = syncBinding(dst, src, 'width'), bh = syncBinding(dst, src, 'height');
+  var dw = !bw && Math.abs(dst.width - src.width) > 0.01;
+  var dh = !bh && Math.abs(dst.height - src.height) > 0.01;
+  if (dw || dh) {
+    if (dst.type === 'TEXT') {
+      if (dst.textAutoResize === 'NONE') dst.resize(src.width, src.height);
+      else if (dst.textAutoResize === 'HEIGHT' && dw) dst.resize(src.width, dst.height);
+    } else if ('resize' in dst) {
+      dst.resize(Math.max(0.01, src.width), Math.max(0.01, src.height));
+    }
+  }
+  copyProp(dst, src, 'layoutSizingHorizontal');
+  copyProp(dst, src, 'layoutSizingVertical');
+  if (isRoot) return;   // the parent places the instance itself
+  copyProp(dst, src, 'layoutPositioning');
+  copyProp(dst, src, 'constraints');
+  var p = dst.parent;
+  if (!p || !('layoutMode' in p) || p.layoutMode === 'NONE' || dst.layoutPositioning === 'ABSOLUTE') {
+    copyProp(dst, src, 'x');
+    copyProp(dst, src, 'y');
+  }
+}
+
+function syncModes(dst, src) {
+  if (!B.collection || !('explicitVariableModes' in src) || !('explicitVariableModes' in dst)) return;
+  var s = src.explicitVariableModes[B.collection.id];
+  if (dst.explicitVariableModes[B.collection.id] === s) return;
+  if (s) dst.setExplicitVariableModeForCollection(B.collection, s);
+  else dst.clearExplicitVariableModeForCollection(B.collection);
+}
+
+function boundId(node, field) {
+  var b = node.boundVariables && node.boundVariables[field];
+  if (Array.isArray(b)) b = b[0];
+  return (b && b.id) || null;
+}
+
+/** Copies one field's variable link; true when `src` is linked there. */
+function syncBinding(dst, src, field) {
+  var s = boundId(src, field);
+  var v = s ? B.varById[s] : null;
+  if (s && !v) return false;   // not one of ours: copy the value instead
+  if (boundId(dst, field) !== s) dst.setBoundVariable(field, v);   // null unlinks
+  return !!v;
+}
+
+function copyProp(dst, src, p) {
+  if (!(p in src) || !(p in dst)) return;
+  var v = src[p];
+  if (v === figma.mixed || same(dst[p], v)) return;
+  dst[p] = (v && typeof v === 'object') ? JSON.parse(JSON.stringify(v)) : v;
+  if (p === 'fills' || p === 'strokes') {
+    // Image crops still to be fitted follow the paints onto the instance
+    B.cropFixups.forEach(function(fx) { if (fx.node === src) fx.node = dst; });
+  }
+}
+
+function same(a, b) {
+  if (typeof a === 'number' && typeof b === 'number') return Math.abs(a - b) < 1e-3;
+  return valueSig(a) === valueSig(b);
+}
+
+/** JSON of a value, leaving out what a linked variable supplies (it differs by mode). */
+function valueSig(v) {
+  return JSON.stringify(v, function(k, x) {
+    if (!x || typeof x !== 'object' || !x.boundVariables) return x;
+    var y = Object.assign({}, x), bv = x.boundVariables;
+    if (bv.color) delete y.color;
+    if (bv.radius) delete y.radius;
+    if (bv.spread) delete y.spread;
+    if (bv.offsetX || bv.offsetY) delete y.offset;
+    return y;
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -832,7 +1432,7 @@ function parsePaint(f, ctx, target, index) {
   if (typeof v === 'string') {
     var c = parseColor(v);
     if (!c) { warn('Unrecognised colour', v); return null; }
-    return solid(c);
+    return bindPaint(solid(c), varFor(f, ctx, 'COLOR'));
   }
   if (typeof v !== 'object') return null;
   if (bool(v.enabled, ctx, true) === false) return null;
@@ -841,7 +1441,7 @@ function parsePaint(f, ctx, target, index) {
   var paint = null;
   if (type === 'color') {
     var cc = parseColor(resolve(v.color, ctx));
-    paint = cc ? solid(cc) : null;
+    paint = cc ? bindPaint(solid(cc), varFor(v.color, ctx, 'COLOR')) : null;
   } else if (type === 'gradient') {
     paint = gradientPaint(v, ctx);
   } else if (type === 'image') {
@@ -875,14 +1475,20 @@ function gradientPaint(g, ctx) {
   var kind = str(g.gradientType, ctx) || 'linear';
   var raw = Array.isArray(g.colors) ? g.colors : [];
   var stops = raw.map(function(s) {
-    return { pos: num(s.position, ctx, 0), c: parseColor(resolve(s.color, ctx)) || { r: 0, g: 0, b: 0, a: 1 } };
+    return {
+      pos: num(s.position, ctx, 0),
+      c: parseColor(resolve(s.color, ctx)) || { r: 0, g: 0, b: 0, a: 1 },
+      v: varFor(s.color, ctx, 'COLOR'),
+    };
   });
   if (!stops.length) return null;
   if (stops.some(function(s) { return s.pos > 1; })) stops.forEach(function(s) { s.pos /= 100; });
   stops.sort(function(a, b) { return a.pos - b.pos; });
-  if (stops.length === 1) stops.push({ pos: 1, c: stops[0].c });
+  if (stops.length === 1) stops.push({ pos: 1, c: stops[0].c, v: stops[0].v });
   var gradientStops = stops.map(function(s) {
-    return { position: clamp01(s.pos), color: { r: s.c.r, g: s.c.g, b: s.c.b, a: clamp01(s.c.a) } };
+    var stop = { position: clamp01(s.pos), color: { r: s.c.r, g: s.c.g, b: s.c.b, a: clamp01(s.c.a) } };
+    if (s.v) stop.boundVariables = { color: figma.variables.createVariableAlias(s.v) };
+    return stop;
   });
 
   var center = {
@@ -1037,7 +1643,7 @@ function applyStroke(node, n, ctx) {
   if (w == null) return;
   var paints = parsePaints(raw, ctx, { node: node, prop: 'strokes' });
   if (!paints.length) return;
-  node.strokes = paints;
+  assignPaints(node, 'strokes', paints);
 
   if (typeof w === 'object') {
     var t = num(w.top, ctx, 0), r = num(w.right, ctx, 0), b = num(w.bottom, ctx, 0), l = num(w.left, ctx, 0);
@@ -1046,11 +1652,16 @@ function applyStroke(node, n, ctx) {
       node.strokeRightWeight = r;
       node.strokeBottomWeight = b;
       node.strokeLeftWeight = l;
+      bindField(node, 'strokeTopWeight', w.top, ctx);
+      bindField(node, 'strokeRightWeight', w.right, ctx);
+      bindField(node, 'strokeBottomWeight', w.bottom, ctx);
+      bindField(node, 'strokeLeftWeight', w.left, ctx);
     } else {
       node.strokeWeight = Math.max(t, r, b, l);
     }
   } else {
     node.strokeWeight = Math.max(0, num(w, ctx, 1));
+    bindField(node, 'strokeWeight', width, ctx);
   }
 
   var a = str(align, ctx);
@@ -1077,7 +1688,7 @@ function applyEffects(node, eff, ctx) {
     var type = str(e.type, ctx);
     if (type === 'shadow') {
       var c = parseColor(resolve(e.color, ctx)) || { r: 0, g: 0, b: 0, a: 1 };
-      out.push({
+      var sh = {
         type: str(e.shadowType, ctx) === 'inner' ? 'INNER_SHADOW' : 'DROP_SHADOW',
         color: { r: c.r, g: c.g, b: c.b, a: clamp01(c.a) },
         offset: { x: num(e.offset && e.offset.x, ctx, 0), y: num(e.offset && e.offset.y, ctx, 0) },
@@ -1085,13 +1696,21 @@ function applyEffects(node, eff, ctx) {
         spread: num(e.spread, ctx, 0),
         visible: true,
         blendMode: BLEND_MODES[str(e.blendMode, ctx)] || 'NORMAL',
-      });
+      };
+      sh = bindEffect(sh, 'color', e.color, ctx, 'COLOR');
+      sh = bindEffect(sh, 'radius', e.blur, ctx, 'FLOAT');
+      sh = bindEffect(sh, 'spread', e.spread, ctx, 'FLOAT');
+      if (e.offset) {
+        sh = bindEffect(sh, 'offsetX', e.offset.x, ctx, 'FLOAT');
+        sh = bindEffect(sh, 'offsetY', e.offset.y, ctx, 'FLOAT');
+      }
+      out.push(sh);
     } else if (type === 'blur' || type === 'background_blur') {
-      out.push({
+      out.push(bindEffect({
         type: type === 'blur' ? 'LAYER_BLUR' : 'BACKGROUND_BLUR',
         radius: Math.max(0, num(e.radius, ctx, 0)),
         visible: true,
-      });
+      }, 'radius', e.radius, ctx, 'FLOAT'));
     } else {
       warn('Unsupported effect skipped', type);
     }
@@ -1111,30 +1730,38 @@ function applyEffects(node, eff, ctx) {
 // CORNER RADIUS & PADDING
 // ─────────────────────────────────────────────────────────────────────────────
 
+var CORNERS = ['topLeftRadius', 'topRightRadius', 'bottomRightRadius', 'bottomLeftRadius'];
+
 function applyCornerRadius(node, cr, ctx) {
   if (cr == null) return;
   if (Array.isArray(cr)) {
-    node.topLeftRadius     = Math.max(0, num(cr[0], ctx, 0));
-    node.topRightRadius    = Math.max(0, num(cr[1], ctx, 0));
-    node.bottomRightRadius = Math.max(0, num(cr[2], ctx, 0));
-    node.bottomLeftRadius  = Math.max(0, num(cr[3], ctx, 0));
+    for (var i = 0; i < 4; i++) {
+      node[CORNERS[i]] = Math.max(0, num(cr[i], ctx, 0));
+      bindField(node, CORNERS[i], cr[i], ctx);
+    }
     return;
   }
   var r = num(cr, ctx, null);
-  if (r != null) node.cornerRadius = Math.max(0, r);
+  if (r != null) {
+    node.cornerRadius = Math.max(0, r);
+    CORNERS.forEach(function(f) { bindField(node, f, cr, ctx); });
+  }
 }
 
-function parsePadding(padding, ctx) {
-  if (padding == null) return { top: 0, right: 0, bottom: 0, left: 0 };
-  if (Array.isArray(padding)) {
-    var p = padding.map(function(v) { return num(v, ctx, 0); });
+/** Padding per side, still raw (numbers or "$variables"). */
+function rawPadding(p) {
+  if (Array.isArray(p)) {
     if (p.length === 2) return { top: p[0], right: p[1], bottom: p[0], left: p[1] };
     if (p.length === 3) return { top: p[0], right: p[1], bottom: p[2], left: p[1] };
     if (p.length >= 4)  return { top: p[0], right: p[1], bottom: p[2], left: p[3] };
     if (p.length === 1) return { top: p[0], right: p[0], bottom: p[0], left: p[0] };
   }
-  var all = num(padding, ctx, 0);
-  return { top: all, right: all, bottom: all, left: all };
+  return { top: p, right: p, bottom: p, left: p };
+}
+
+function parsePadding(padding, ctx) {
+  var r = rawPadding(padding);
+  return { top: num(r.top, ctx, 0), right: num(r.right, ctx, 0), bottom: num(r.bottom, ctx, 0), left: num(r.left, ctx, 0) };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1192,9 +1819,18 @@ function setPosition(node, x, y) {
 function createNode(n, ctx, parent) {
   if (!n || typeof n !== 'object') return null;
   var c = withTheme(ctx, n);
-  var node = null;
+  // A node with its own theme gets that Figma mode; with no such mode, plain values
+  var mode = null;
+  if (B.vars && n.theme && typeof n.theme === 'object') {
+    mode = modeFor(c.theme);
+    if (!mode) c.noBind = true;
+  }
+  var node = null, linked = false;
   try {
-    switch (n.type) {
+    if (B.components && (n.type === 'ref' || n.reusable === true)) {
+      node = createInstanceNode(n, c, parent);
+      linked = true;
+    } else switch (n.type) {
       case 'frame':     node = createFrame(n, c, parent, true);  break;
       case 'group':     node = createGroup(n, c);                break;
       case 'rectangle': node = createRect(n, c, parent);         break;
@@ -1215,7 +1851,8 @@ function createNode(n, ctx, parent) {
         else warn('Unsupported node type skipped', n.type);
     }
     if (!node) return null;
-    applyCommon(node, n, c);
+    if (!linked) applyCommon(node, n, c);   // an instance (or its plain copy) has it already
+    if (mode) try { node.setExplicitVariableModeForCollection(B.collection, mode); } catch (_) {}
     B.layers++;
     return node;
   } catch (e) {
@@ -1228,8 +1865,12 @@ function createNode(n, ctx, parent) {
 
 function applyCommon(node, n, ctx) {
   if (bool(n.enabled, ctx, true) === false) node.visible = false;
+  bindField(node, 'visible', n.enabled, ctx);
   var op = num(n.opacity, ctx, null);
-  if (op != null) node.opacity = clamp01(op);
+  if (op != null) {
+    node.opacity = clamp01(op);
+    bindField(node, 'opacity', n.opacity, ctx);
+  }
   var rot = num(n.rotation, ctx, 0);
   if (rot) try { node.rotation = rot; } catch (_) {}
   if (bool(n.flipX, ctx, false) || bool(n.flipY, ctx, false)) warn('flipX / flipY is not applied', n.name || n.id);
@@ -1245,14 +1886,15 @@ function appendChildren(frame, n, ctx, mode, contentW, contentH) {
     var cn = createNode(child, ctx, childParent);
     if (!cn) continue;
     frame.appendChild(cn);
-    var abs = isAbsolute(child, ctx);
+    var eff = effective(child, ctx);   // an instance: its own values over its component's
+    var abs = isAbsolute(eff, ctx);
     if (mode !== 'NONE' && abs) {
       try { cn.layoutPositioning = 'ABSOLUTE'; } catch (_) {}
     }
     if (mode === 'NONE' || abs) {
-      setPosition(cn, num(child.x, ctx, 0), num(child.y, ctx, 0));
+      setPosition(cn, num(eff.x, ctx, 0), num(eff.y, ctx, 0));
       // fill_container outside a layout: keep stretching with the parent
-      var ws = sizeSpec(child.width, ctx), hs = sizeSpec(child.height, ctx);
+      var ws = sizeSpec(eff.width, ctx), hs = sizeSpec(eff.height, ctx);
       if (ws.kind === 'fill' || hs.kind === 'fill') {
         try {
           cn.constraints = {
@@ -1262,7 +1904,7 @@ function appendChildren(frame, n, ctx, mode, contentW, contentH) {
         } catch (_) {}
       }
     } else {
-      placed.push([cn, child]);
+      placed.push([cn, eff]);
     }
   }
   // FILL is set after every sibling exists so hugging parents measure correctly
@@ -1308,6 +1950,8 @@ function createFrame(n, ctx, parent, isFrame) {
   var w0 = initialSize(ws, parent ? parent.contentW : null, inLayout);
   var h0 = initialSize(hs, parent ? parent.contentH : null, inLayout);
   frame.resize(safeSize(w0, 1), safeSize(h0, 1));
+  if (ws.kind === 'fixed') bindField(frame, 'width', n.width, ctx);
+  if (hs.kind === 'fixed') bindField(frame, 'height', n.height, ctx);
 
   var pad = parsePadding(n.padding, ctx);
   if (mode !== 'NONE') {
@@ -1316,6 +1960,12 @@ function createFrame(n, ctx, parent, isFrame) {
     frame.paddingRight  = pad.right;
     frame.paddingBottom = pad.bottom;
     frame.paddingLeft   = pad.left;
+    bindField(frame, 'itemSpacing', n.gap, ctx);
+    var rp = rawPadding(n.padding);
+    bindField(frame, 'paddingTop', rp.top, ctx);
+    bindField(frame, 'paddingRight', rp.right, ctx);
+    bindField(frame, 'paddingBottom', rp.bottom, ctx);
+    bindField(frame, 'paddingLeft', rp.left, ctx);
     var align = str(n.alignItems, ctx);
     frame.counterAxisAlignItems = align === 'center' ? 'CENTER' : align === 'end' ? 'MAX' : 'MIN';
     var justify = str(n.justifyContent, ctx);
@@ -1331,7 +1981,7 @@ function createFrame(n, ctx, parent, isFrame) {
     frame.layoutSizingVertical   = (hs.kind === 'fit' && (hasKids || hs.value == null)) ? 'HUG' : 'FIXED';
   }
 
-  frame.fills = parsePaints(n.fill, ctx, { node: frame, prop: 'fills' });
+  assignPaints(frame, 'fills', parsePaints(n.fill, ctx, { node: frame, prop: 'fills' }));
   applyCornerRadius(frame, n.cornerRadius, ctx);
   applyStroke(frame, n, ctx);
   applyEffects(frame, n.effect, ctx);
@@ -1398,13 +2048,16 @@ function createGroup(n, ctx) {
 
 function sizeShape(node, n, ctx, parent, defaultSize) {
   var inLayout = inLayoutOf(parent, n, ctx);
-  var w = initialSize(sizeSpec(n.width, ctx), parent ? parent.contentW : null, inLayout);
-  var h = initialSize(sizeSpec(n.height, ctx), parent ? parent.contentH : null, inLayout);
+  var ws = sizeSpec(n.width, ctx), hs = sizeSpec(n.height, ctx);
+  var w = initialSize(ws, parent ? parent.contentW : null, inLayout);
+  var h = initialSize(hs, parent ? parent.contentH : null, inLayout);
   node.resize(safeSize(w, defaultSize), safeSize(h, defaultSize));
+  if (ws.kind === 'fixed') bindField(node, 'width', n.width, ctx);
+  if (hs.kind === 'fixed') bindField(node, 'height', n.height, ctx);
 }
 
 function paintShape(node, n, ctx) {
-  node.fills = parsePaints(n.fill, ctx, { node: node, prop: 'fills' });
+  assignPaints(node, 'fills', parsePaints(n.fill, ctx, { node: node, prop: 'fills' }));
   applyStroke(node, n, ctx);
   applyEffects(node, n.effect, ctx);
 }
@@ -1458,7 +2111,10 @@ function createPolygon(n, ctx, parent) {
   poly.pointCount = Math.max(3, Math.round(num(n.polygonCount, ctx, 3)));
   paintShape(poly, n, ctx);
   var r = num(n.cornerRadius, ctx, null);
-  if (r != null) poly.cornerRadius = Math.max(0, r);
+  if (r != null) {
+    poly.cornerRadius = Math.max(0, r);
+    bindField(poly, 'cornerRadius', n.cornerRadius, ctx);
+  }
   return poly;
 }
 
@@ -1537,8 +2193,8 @@ function iconTemplate(key, paints) {
       if (paints.length) {
         // Stroke icons (lucide, feather) get strokes tinted, filled ones fills
         tpl.findAll(function() { return true; }).forEach(function(ch) {
-          if ('fills' in ch && Array.isArray(ch.fills) && ch.fills.length) ch.fills = paints;
-          if ('strokes' in ch && Array.isArray(ch.strokes) && ch.strokes.length) ch.strokes = paints;
+          if ('fills' in ch && Array.isArray(ch.fills) && ch.fills.length) assignPaints(ch, 'fills', paints);
+          if ('strokes' in ch && Array.isArray(ch.strokes) && ch.strokes.length) assignPaints(ch, 'strokes', paints);
         });
       }
     } catch (e) {
@@ -1613,9 +2269,16 @@ function createText(n, ctx, parent) {
   var href = str(n.href, ctx);
   if (href && text.characters.length) try { text.hyperlink = { type: 'URL', value: href }; } catch (_) {}
 
-  text.fills = parsePaints(n.fill, ctx, { node: text, prop: 'fills' });
+  assignPaints(text, 'fills', parsePaints(n.fill, ctx, { node: text, prop: 'fills' }));
   applyStroke(text, n, ctx);
   applyEffects(text, n.effect, ctx);
+
+  bindField(text, 'fontSize', n.fontSize, ctx);
+  bindField(text, 'letterSpacing', n.letterSpacing, ctx);
+  if (isVarRef(n.content, ctx)) bindField(text, 'characters', n.content, ctx);
+  // Only when Figma has that family: a link to a missing font would show as missing
+  var fam = str(n.fontFamily, ctx);
+  if (fam && text.fontName.family.toLowerCase() === fam.toLowerCase()) bindField(text, 'fontFamily', n.fontFamily, ctx);
 
   var growth = str(n.textGrowth, ctx) || 'auto';
   if (growth === 'auto') {
